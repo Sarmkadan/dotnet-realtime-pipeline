@@ -11,12 +11,14 @@ using DotNetRealtimePipeline.Domain.Models;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 
 /// <summary>
 /// Aggregates <see cref="DataPoint"/> values over configurable time windows
 /// (tumbling, sliding, or session) and produces <see cref="MetricAggregation"/> results.
 /// </summary>
+[DebuggerDisplay("WindowAggregator {WindowType} Size={WindowSizeMs}ms Slide={SlideSizeMs}ms OpenWindows={ActiveWindowCount}")]
 public sealed class WindowAggregator
 {
     private readonly long _windowSizeMs;
@@ -45,6 +47,29 @@ public sealed class WindowAggregator
 
     /// <summary>Gets the number of active (not yet emitted) windows.</summary>
     public int ActiveWindowCount => _windows.Count;
+
+    /// <summary>Gets the windowing strategy used by this aggregator.</summary>
+    public WindowType WindowType => _windowType;
+
+    /// <summary>Gets the window size in milliseconds.</summary>
+    public long WindowSizeMs => _windowSizeMs;
+
+    /// <summary>Gets the slide interval in milliseconds.</summary>
+    public long SlideSizeMs => _slideSizeMs;
+
+    /// <summary>
+    /// Captures a point-in-time diagnostic snapshot of the window configuration and open window count.
+    /// </summary>
+    /// <returns>An immutable <see cref="WindowAggregatorDiagnostics"/> instance.</returns>
+    public WindowAggregatorDiagnostics GetDiagnostics() =>
+        new(_windowType, _windowSizeMs, _slideSizeMs, ActiveWindowCount);
+
+    /// <summary>
+    /// Returns a human-readable summary of the window type, size, slide and open window count.
+    /// </summary>
+    /// <returns>A formatted string describing the aggregator's current state.</returns>
+    public override string ToString() =>
+        $"WindowAggregator {{ Type = {_windowType}, SizeMs = {_windowSizeMs}, SlideMs = {_slideSizeMs}, OpenWindows = {ActiveWindowCount} }}";
 
     /// <summary>
     /// Adds a data point to all windows it belongs to.

@@ -9,6 +9,7 @@ namespace DotNetRealtimePipeline.Services;
 using DotNetRealtimePipeline.Domain.Models;
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -19,11 +20,14 @@ using System.Threading.Tasks;
 /// can resume from the last committed position rather than reprocessing
 /// from the beginning.
 /// </summary>
+[DebuggerDisplay("CheckpointManager Stages={_checkpoints.Count} LastOffset={LastOffset} LastCheckpointUtc={LastCheckpointUtc}")]
 public sealed class CheckpointManager : IDisposable
 {
     private readonly ConcurrentDictionary<string, CheckpointEntry> _checkpoints = new();
     private readonly string? _persistencePath;
     private readonly SemaphoreSlim _fileLock = new(1, 1);
+    private readonly object _lastCommitLock = new();
+    private volatile CheckpointEntry? _lastCommit;
     private volatile bool _disposed;
 
     /// <summary>
@@ -62,10 +66,36 @@ public sealed class CheckpointManager : IDisposable
         };
 
         _checkpoints[stageName] = entry;
+        RecordLastCommit(entry);
 
         if (_persistencePath is not null)
             await FlushToDiskAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Gets the offset of the most recent checkpoint commit across all stages, or -1 if none has been committed.
+    /// </summary>
+    public long LastOffset => _lastCommit?.Offset ?? -1L;
+
+    /// <summary>
+    /// Gets the UTC time of the most recent checkpoint commit across all stages, or <see langword="null"/> if none.
+    /// </summary>
+    public DateTimeOffset? LastCheckpointUtc => _lastCommit?.CommittedAtUtc;
+
+    /// <summary>
+    /// Captures a point-in-time diagnostic snapshot of the most recent commit and the number of tracked stages.
+    /// Safe to call from any thread.
+    /// </summary>
+    /// <returns>An immutable <see cref="CheckpointDiagnostics"/> instance.</returns>
+    public CheckpointDiagnostics GetDiagnostics() =>
+        new(LastOffset, LastCheckpointUtc, _checkpoints.Count);
+
+    /// <summary>
+    /// Returns a human-readable summary of the most recent checkpoint and the number of tracked stages.
+    /// </summary>
+    /// <returns>A formatted string containing the last offset, last checkpoint time and stage count.</returns>
+    public override string ToString() =>
+        $"CheckpointManager {{ Stages = {_checkpoints.Count}, LastOffset = {LastOffset}, LastCheckpointUtc = {LastCheckpointUtc?.ToString("O") ?? "none"}, Persistent = {_persistencePath is not null} }}";
 
     /// <summary>
     /// Retrieves the last committed offset for a stage.
@@ -128,12 +158,25 @@ public sealed class CheckpointManager : IDisposable
             if (entries is not null)
             {
                 foreach (var entry in entries)
+                {
                     _checkpoints[entry.StageName] = entry;
+                    RecordLastCommit(entry);
+                }
             }
         }
         finally
         {
             _fileLock.Release();
+        }
+    }
+
+    private void RecordLastCommit(CheckpointEntry entry)
+    {
+        lock (_lastCommitLock)
+        {
+            // Keep the newest commit so out-of-order completions do not regress the snapshot.
+            if (_lastCommit is null || entry.CommittedAtUtc >= _lastCommit.CommittedAtUtc)
+                _lastCommit = entry;
         }
     }
 

@@ -6,6 +6,7 @@
 
 namespace DotNetRealtimePipeline.Services;
 
+using DotNetRealtimePipeline.Constants;
 using DotNetRealtimePipeline.Domain.Enums;
 using DotNetRealtimePipeline.Domain.Models;
 using DotNetRealtimePipeline.Data.Repositories;
@@ -21,8 +22,10 @@ using System.Threading.Tasks;
 /// Processes a continuous stream of <see cref="DataPoint"/> items through
 /// configurable pipeline stages with bounded concurrency and cancellation support.
 /// </summary>
+[DebuggerDisplay("StreamProcessor {StageName} State={State} Processed={TotalProcessed} Failed={TotalFailed} Pending={PendingCount}")]
 public sealed class StreamProcessor : IDisposable
 {
+    private readonly string _stageName;
     private readonly Channel<DataPoint> _ingressChannel;
     private readonly DataProcessingService _processingService;
     private readonly BackpressureService _backpressureService;
@@ -32,6 +35,7 @@ public sealed class StreamProcessor : IDisposable
     private long _totalProcessed;
     private long _totalFailed;
     private volatile bool _disposed;
+    private volatile StreamProcessorState _state = StreamProcessorState.Created;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="StreamProcessor"/> class.
@@ -39,14 +43,18 @@ public sealed class StreamProcessor : IDisposable
     /// <param name="processingService">Service that handles individual data point processing.</param>
     /// <param name="backpressureService">Service that manages flow control.</param>
     /// <param name="config">Pipeline configuration including buffer limits and stage definitions.</param>
+    /// <param name="stageName">Name of the pipeline stage this processor serves; used in diagnostics.</param>
     public StreamProcessor(
         DataProcessingService processingService,
         BackpressureService backpressureService,
-        PipelineConfig config)
+        PipelineConfig config,
+        string stageName = PipelineConstants.StageName_Ingestion)
     {
         _processingService = processingService ?? throw new ArgumentNullException(nameof(processingService));
         _backpressureService = backpressureService ?? throw new ArgumentNullException(nameof(backpressureService));
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        ArgumentException.ThrowIfNullOrEmpty(stageName);
+        _stageName = stageName;
 
         _ingressChannel = Channel.CreateBounded<DataPoint>(new BoundedChannelOptions((int)config.MaxBufferSize)
         {
@@ -67,6 +75,26 @@ public sealed class StreamProcessor : IDisposable
 
     /// <summary>Gets the number of items currently waiting in the ingress channel.</summary>
     public int PendingCount => _ingressChannel.Reader.Count;
+
+    /// <summary>Gets the pipeline stage name this processor serves.</summary>
+    public string StageName => _stageName;
+
+    /// <summary>Gets the current lifecycle state of the processor.</summary>
+    public StreamProcessorState State => _state;
+
+    /// <summary>
+    /// Captures a point-in-time diagnostic snapshot. Safe to call from any thread while the processor is running.
+    /// </summary>
+    /// <returns>An immutable <see cref="StreamProcessorDiagnostics"/> instance.</returns>
+    public StreamProcessorDiagnostics GetDiagnostics() =>
+        new(_stageName, _state, TotalProcessed, TotalFailed, PendingCount);
+
+    /// <summary>
+    /// Returns a human-readable summary of the processor's stage, state and counters.
+    /// </summary>
+    /// <returns>A formatted string containing the stage name, state, processed/failed counts and pending count.</returns>
+    public override string ToString() =>
+        $"StreamProcessor {{ Stage = {_stageName}, State = {_state}, Processed = {TotalProcessed}, Failed = {TotalFailed}, Pending = {PendingCount} }}";
 
     /// <summary>
     /// Submits a data point to the stream for processing.
@@ -104,6 +132,8 @@ public sealed class StreamProcessor : IDisposable
             int consumerId = i;
             _consumers.Add(Task.Run(() => ConsumeLoopAsync(consumerId, _cts.Token)));
         }
+
+        _state = StreamProcessorState.Running;
     }
 
     /// <summary>
@@ -113,6 +143,9 @@ public sealed class StreamProcessor : IDisposable
     /// <returns>A task that completes when all consumers have finished.</returns>
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
+        if (_state == StreamProcessorState.Running)
+            _state = StreamProcessorState.Stopping;
+
         _ingressChannel.Writer.TryComplete();
 
         if (_consumers.Count > 0)
@@ -126,6 +159,9 @@ public sealed class StreamProcessor : IDisposable
         }
 
         _consumers.Clear();
+
+        if (_state == StreamProcessorState.Stopping)
+            _state = StreamProcessorState.Stopped;
     }
 
     /// <summary>
@@ -168,6 +204,7 @@ public sealed class StreamProcessor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _state = StreamProcessorState.Disposed;
 
         _cts.Cancel();
         _ingressChannel.Writer.TryComplete();

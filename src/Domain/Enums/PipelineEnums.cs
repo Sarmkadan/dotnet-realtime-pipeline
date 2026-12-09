@@ -175,3 +175,24 @@ public enum RetryPolicy
     Exponential = 3,
     Custom = 4
 }
+
+/// <summary>
+/// Lifecycle state of a <see cref="Services.StreamProcessor"/>.
+/// </summary>
+public enum StreamProcessorState
+{
+    /// <summary>Constructed but consumers have not been started.</summary>
+    Created = 0,
+
+    /// <summary>Consumer loops are running and accepting items.</summary>
+    Running = 1,
+
+    /// <summary>The ingress channel is complete and consumers are draining.</summary>
+    Stopping = 2,
+
+    /// <summary>All consumers have finished draining.</summary>
+    Stopped = 3,
+
+    /// <summary>The processor has been disposed.</summary>
+    Disposed = 4
+}
