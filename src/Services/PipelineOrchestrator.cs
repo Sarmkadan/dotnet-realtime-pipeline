@@ -32,8 +32,12 @@ public class PipelineOrchestrator : IAsyncDisposable
     private readonly QueryService _queryService;
     private readonly PipelineConfig _config;
 
-    private bool _isRunning;
+    private volatile bool _isRunning;
     private volatile bool _drainRequested;
+    private volatile StreamProcessor? _streamProcessor;
+    private volatile WindowAggregator? _windowAggregator;
+    private volatile BackpressureHandler? _backpressureHandler;
+    private volatile CheckpointManager? _checkpointManager;
     private bool _disposed;
     private readonly Queue<DataPoint> _incomingDataQueue = new();
     private long _totalProcessed;
@@ -234,21 +238,58 @@ public class PipelineOrchestrator : IAsyncDisposable
     public QueryService GetQueryService() => _queryService;
 
     /// <summary>
-    /// Gets the current pipeline status.
+    /// Registers the component instances whose diagnostics are aggregated into <see cref="GetStatus"/>.
+    /// The orchestrator does not own these components; pass <see langword="null"/> to detach one.
+    /// </summary>
+    /// <param name="streamProcessor">The stream processor serving the ingestion stage, if any.</param>
+    /// <param name="windowAggregator">The window aggregator used for windowed output, if any.</param>
+    /// <param name="backpressureHandler">The handler that applies flow control for the ingestion stage, if any.</param>
+    /// <param name="checkpointManager">The checkpoint manager tracking stage offsets, if any.</param>
+    public void AttachDiagnostics(
+        StreamProcessor? streamProcessor = null,
+        WindowAggregator? windowAggregator = null,
+        BackpressureHandler? backpressureHandler = null,
+        CheckpointManager? checkpointManager = null)
+    {
+        _streamProcessor = streamProcessor;
+        _windowAggregator = windowAggregator;
+        _backpressureHandler = backpressureHandler;
+        _checkpointManager = checkpointManager;
+    }
+
+    /// <summary>
+    /// Gets a point-in-time status snapshot of the pipeline and its attached components.
+    /// Safe to call from any thread while the pipeline is running; the returned object is not updated afterwards.
     /// </summary>
     /// <returns>The <see cref="PipelineStatus"/> object representing the current status.</returns>
     public PipelineStatus GetStatus()
     {
+        int pending;
+        lock (_incomingDataQueue)
+        {
+            pending = _incomingDataQueue.Count;
+        }
+
+        // Read each volatile reference once so the snapshot is internally consistent.
+        var processor = _streamProcessor;
+        var window = _windowAggregator;
+        var handler = _backpressureHandler;
+        var checkpoints = _checkpointManager;
+
         return new PipelineStatus
         {
             IsRunning = _isRunning,
-            TotalDataPointsProcessed = _totalProcessed,
-            TotalDataPointsFailed = _totalFailed,
-            PendingItemsInQueue = _incomingDataQueue.Count,
+            TotalDataPointsProcessed = Interlocked.Read(ref _totalProcessed),
+            TotalDataPointsFailed = Interlocked.Read(ref _totalFailed),
+            PendingItemsInQueue = pending,
             ConfigurationName = _config.PipelineName,
             ConfigurationVersion = _config.Version,
             BackpressureStatus = _backpressureService.GetSystemStatus(),
-            Timestamp = DateTime.UtcNow
+            Timestamp = DateTime.UtcNow,
+            Stream = processor?.GetDiagnostics(),
+            Window = window?.GetDiagnostics(),
+            Backpressure = handler?.GetDiagnostics(PipelineConstants.StageName_Ingestion),
+            Checkpoint = checkpoints?.GetDiagnostics()
         };
     }
 
@@ -482,21 +523,60 @@ public sealed class BatchProcessingResult
 public sealed class PipelineStatus
 {
     /// <summary>Gets a value indicating whether the pipeline is currently running.</summary>
-    public bool IsRunning { get; set; }
+    public bool IsRunning { get; init; }
     /// <summary>Gets the total number of data points successfully processed.</summary>
-    public long TotalDataPointsProcessed { get; set; }
+    public long TotalDataPointsProcessed { get; init; }
     /// <summary>Gets the total number of data points that failed processing.</summary>
-    public long TotalDataPointsFailed { get; set; }
+    public long TotalDataPointsFailed { get; init; }
     /// <summary>Gets the number of items currently pending in the incoming queue.</summary>
-    public int PendingItemsInQueue { get; set; }
+    public int PendingItemsInQueue { get; init; }
     /// <summary>Gets or sets the name of the pipeline configuration.</summary>
-    public string ConfigurationName { get; set; } = "";
+    public string ConfigurationName { get; init; } = "";
     /// <summary>Gets or sets the version of the pipeline configuration.</summary>
-    public string ConfigurationVersion { get; set; } = "";
+    public string ConfigurationVersion { get; init; } = "";
     /// <summary>Gets or sets the timestamp when the status was last updated.</summary>
-    public DateTime Timestamp { get; set; }
+    public DateTime Timestamp { get; init; }
     /// <summary>Gets or sets the current backpressure system status.</summary>
-    public BackpressureSystemStatus BackpressureStatus { get; set; } = new();
+    public BackpressureSystemStatus BackpressureStatus { get; init; } = new();
+
+    /// <summary>Gets the stream processor diagnostics, or <see langword="null"/> if no processor is attached.</summary>
+    public StreamProcessorDiagnostics? Stream { get; init; }
+
+    /// <summary>Gets the window aggregator diagnostics, or <see langword="null"/> if none is attached.</summary>
+    public WindowAggregatorDiagnostics? Window { get; init; }
+
+    /// <summary>Gets the ingestion-stage backpressure diagnostics, or <see langword="null"/> if no handler is attached.</summary>
+    public BackpressureDiagnostics? Backpressure { get; init; }
+
+    /// <summary>Gets the checkpoint diagnostics, or <see langword="null"/> if no checkpoint manager is attached.</summary>
+    public CheckpointDiagnostics? Checkpoint { get; init; }
+
+    /// <summary>
+    /// Returns a human-readable representation of the snapshot, including attached component diagnostics.
+    /// </summary>
+    /// <returns>A formatted string containing the pipeline counters and any attached component diagnostics.</returns>
+    public override string ToString()
+    {
+        var parts = new List<string>
+        {
+            $"Running = {IsRunning}",
+            $"Processed = {TotalDataPointsProcessed}",
+            $"Failed = {TotalDataPointsFailed}",
+            $"Pending = {PendingItemsInQueue}",
+            $"Config = {ConfigurationName} v{ConfigurationVersion}"
+        };
+
+        if (Stream is not null)
+            parts.Add($"Stream = {Stream.StageName}/{Stream.State} (Processed = {Stream.TotalProcessed}, Failed = {Stream.TotalFailed}, Pending = {Stream.PendingCount})");
+        if (Window is not null)
+            parts.Add($"Window = {Window.WindowType} (SizeMs = {Window.WindowSizeMs}, OpenWindows = {Window.OpenWindows})");
+        if (Backpressure is not null)
+            parts.Add($"Backpressure = (Capacity = {Backpressure.Capacity}, CurrentFill = {Backpressure.CurrentFill}, Dropped = {Backpressure.DroppedCount})");
+        if (Checkpoint is not null)
+            parts.Add($"Checkpoint = (LastOffset = {Checkpoint.LastOffset}, LastCheckpointUtc = {Checkpoint.LastCheckpointUtc?.ToString("O") ?? "none"})");
+
+        return $"PipelineStatus {{ {string.Join(", ", parts)} }}";
+    }
 
     /// <summary>
     /// Gets a short summary of the pipeline status.

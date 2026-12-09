@@ -10,6 +10,8 @@ using DotNetRealtimePipeline.Domain.Enums;
 using DotNetRealtimePipeline.Domain.Models;
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,6 +21,7 @@ using System.Threading.Tasks;
 /// Unlike <see cref="BackpressureService"/> which tracks state,
 /// this class executes the actual flow-control actions.
 /// </summary>
+[DebuggerDisplay("BackpressureHandler Stages={StageCount} Capacity={TotalCapacity} Fill={TotalFill} Dropped={TotalDropped}")]
 public sealed class BackpressureHandler : IDisposable
 {
     private readonly BackpressureService _backpressureService;
@@ -81,6 +84,51 @@ public sealed class BackpressureHandler : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(stageName);
         return _droppedCounts.GetValueOrDefault(stageName, 0L);
     }
+
+    /// <summary>
+    /// Captures buffer capacity, current fill and dropped-item count for a stage.
+    /// Stages with no registered context report zero capacity and fill.
+    /// </summary>
+    /// <param name="stageName">The pipeline stage name.</param>
+    /// <returns>An immutable <see cref="BackpressureDiagnostics"/> instance.</returns>
+    /// <exception cref="ArgumentException"><paramref name="stageName"/> is null or empty.</exception>
+    public BackpressureDiagnostics GetDiagnostics(string stageName)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(stageName);
+        var context = _backpressureService.GetContext(stageName);
+        return new BackpressureDiagnostics(
+            Capacity: context?.MaxBufferCapacity ?? 0L,
+            CurrentFill: context?.BufferSize ?? 0L,
+            DroppedCount: GetDroppedCount(stageName));
+    }
+
+    /// <summary>
+    /// Returns a human-readable summary of buffer capacity, fill and dropped items across all tracked stages.
+    /// </summary>
+    /// <returns>A formatted string containing the aggregated diagnostics.</returns>
+    public override string ToString()
+    {
+        var stages = _backpressureService.GetBufferStatus().Keys.ToList();
+        long capacity = 0, fill = 0;
+        foreach (var stage in stages)
+        {
+            var diag = GetDiagnostics(stage);
+            capacity += diag.Capacity;
+            fill += diag.CurrentFill;
+        }
+
+        return $"BackpressureHandler {{ Stages = {stages.Count}, Capacity = {capacity}, CurrentFill = {fill}, Dropped = {TotalDropped} }}";
+    }
+
+    private int StageCount => _backpressureService.GetBufferStatus().Count;
+
+    private long TotalCapacity => _backpressureService.GetBufferStatus().Keys
+        .Sum(stage => GetDiagnostics(stage).Capacity);
+
+    private long TotalFill => _backpressureService.GetBufferStatus().Keys
+        .Sum(stage => GetDiagnostics(stage).CurrentFill);
+
+    private long TotalDropped => _droppedCounts.Values.Sum();
 
     /// <summary>
     /// Resets the dropped-item counter for a stage.
